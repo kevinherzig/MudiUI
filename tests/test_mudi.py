@@ -692,3 +692,466 @@ class TestIdleBlankSurvivesClockStep(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeModem:
+    """Stands in for the ubus/AT surface, using the payload shapes captured from the box
+    with the eSIM active (docs/esim.txt): slots are STRINGS, RSRP is a string, and
+    `cellular.network info` without a slot returns only the active slot.
+    """
+
+    def __init__(self, slot, sims, networks, at=None, bare_reply_empty=False, bare_slot=None):
+        self.slot, self.sims, self.networks, self.at = slot, sims, networks, at or {}
+        self.bare_reply_empty = bare_reply_empty        # firmware that needs an explicit slot
+        self.bare_slot = bare_slot                      # bare reply naming a NON-active slot
+        self.at_calls = []
+
+    def ubus(self, obj, method, args):
+        if obj == "cellular.modem":
+            return {"bus": "cpu", "status": 0, "current_sim_slot": self.slot,
+                    "slot_switch_status": 0}
+        if obj == "cellular.sim":
+            return {"sims": self.sims}
+        if obj == "cellular.network":
+            if "slot" not in args and self.bare_reply_empty: return {"networks": []}
+            want = str(args["slot"]) if "slot" in args else (self.bare_slot or self.slot)
+            if want == "0":
+                return {"ret": 2, "resp": "Invalid parameter"}
+            return {"networks": [n for n in self.networks if n["slot"] == want],
+                    "ret": 0, "resp": "Success"}
+        return {}
+
+    def at_cmd(self, cmd, sub_id, timeout=5):
+        self.at_calls.append((cmd, sub_id))
+        return {"data": self.at.get((cmd, sub_id), "\r\nERROR\r\n"), "channel_status": True}
+
+
+def cell(rsrp, cid, mode="LTE FDD", band=3, ch="35A"):
+    return {"id": cid, "type": "servingcell", "mode": mode, "band": band,
+            "rsrp": rsrp, "rsrp_level": 2, "rsrq": "-15", "rsrq_level": 1,
+            "sinr": "9", "sinr_level": 3, "dl_bandwidth": "20MHz", "tx_channel": ch}
+
+
+SIM_CARD = {"slot": "1", "bus": "cpu", "carrier": "CarrierA", "status": 6, "type": 0}
+SIM_ESIM = {"slot": "2", "bus": "cpu", "carrier": "CarrierB", "status": 6, "type": 1}
+NET_CARD = {"slot": "1", "bus": "cpu", "cell_info": cell("-105", "1A2B001", ch="8603")}
+NET_ESIM = {"slot": "2", "bus": "cpu", "cell_info": cell("-110", "1A2B3C4")}
+NET_IDLE = {"slot": "1", "bus": "cpu", "cell_info": {"id": "-", "rsrp": "-"}}
+
+
+@contextlib.contextmanager
+def modem(fake):
+    ubus, at = mudi._ubus, mudi._at
+    mudi._ubus, mudi._at = fake.ubus, fake.at_cmd
+    try:
+        yield fake
+    finally:
+        mudi._ubus, mudi._at = ubus, at
+
+
+def poll(fake, times=1):
+    """Poll a CellularSource against `fake` and return the values it published."""
+    src = mudi.CellularSource()
+    out = {}
+    src._emit = lambda k, v: out.__setitem__(k, v)
+    with modem(fake):
+        for _ in range(times):
+            src.poll()
+    return out
+
+
+class TestActiveSimSelection(unittest.TestCase):
+    """The active SIM may be an eSIM in any slot — nothing may fall back to slot 1."""
+
+    def test_esim_slot_is_read_not_assumed(self):
+        out = poll(FakeModem("2", [SIM_CARD, SIM_ESIM], [NET_CARD, NET_ESIM]))
+        self.assertEqual(out["cell.id"], "1A2B3C4")      # the eSIM's cell, not SIM 1's
+        self.assertEqual(out["signal.rsrp"], -110)
+
+    def test_physical_sim_still_works(self):
+        out = poll(FakeModem("1", [SIM_CARD, SIM_ESIM], [NET_CARD, NET_ESIM]))
+        self.assertEqual(out["cell.id"], "1A2B001")
+        self.assertEqual(out["sim.slot"], "SIM1")
+        self.assertEqual(out["sim.carrier"], "CarrierA")
+
+    def test_string_slots_compare_as_slots(self):
+        src = mudi.CellularSource()
+        with modem(FakeModem("2", [SIM_ESIM], [NET_ESIM])):
+            src.poll()
+        self.assertEqual(src._slot, 2)                   # "2" -> 2, matched against slot "2"
+
+    def test_slot_is_asked_for_explicitly_when_the_bare_reply_omits_it(self):
+        fake = FakeModem("2", [SIM_ESIM], [NET_ESIM], bare_reply_empty=True)
+        self.assertEqual(poll(fake)["cell.id"], "1A2B3C4")
+
+    def test_a_sim_switch_is_picked_up_on_the_next_poll(self):
+        fake = FakeModem("2", [SIM_CARD, SIM_ESIM], [NET_CARD, NET_ESIM])
+        src = mudi.CellularSource()
+        out = {}
+        src._emit = lambda k, v: out.__setitem__(k, v)
+        with modem(fake):
+            src.poll()
+            self.assertEqual(out["sim.carrier"], "CarrierB")
+            fake.slot = "1"                              # user switches to the physical card
+            src.poll()                                   # next 4 s poll, not the 32 s cycle
+        self.assertEqual(out["sim.slot"], "SIM1")
+        self.assertEqual(out["sim.carrier"], "CarrierA")
+        self.assertEqual(out["cell.id"], "1A2B001")
+
+    def test_current_sim_slot_outranks_a_disagreeing_bare_reply(self):
+        fake = FakeModem("1", [SIM_CARD, SIM_ESIM], [NET_CARD, NET_ESIM], bare_slot="2")
+        out = poll(fake)
+        self.assertEqual(out["sim.slot"], "SIM1")        # the modem said slot 1
+        self.assertEqual(out["cell.id"], "1A2B001")
+
+    def test_idle_sim_still_reports_a_cell_so_the_slot_decides(self):
+        """docs/esim.txt: the idle card sat at RSRP -105 with no IP while the eSIM carried
+        the traffic — signal strength cannot be used to pick the active SIM."""
+        out = poll(FakeModem("2", [SIM_CARD, SIM_ESIM], [NET_CARD, NET_ESIM]))
+        self.assertEqual(out["cell.id"], "1A2B3C4")      # eSIM, despite SIM 1 being "on air"
+
+    def test_idle_slot_stub_is_never_shown_as_the_serving_cell(self):
+        with self.assertRaises(RuntimeError):
+            poll(FakeModem("1", [SIM_CARD], [NET_IDLE]))
+
+    def test_no_service_replaces_the_previous_sims_mode(self):
+        src = mudi.CellularSource()
+        out = {}
+        src._emit = lambda k, v: out.__setitem__(k, v)
+        with modem(FakeModem("1", [SIM_CARD], [NET_IDLE])), contextlib.suppress(RuntimeError):
+            src.poll()
+        self.assertEqual(out["net.mode"], "NO SVC")
+
+
+class TestSimLabelAndCarrier(unittest.TestCase):
+    def test_esim_is_labelled_esim_not_sim2(self):
+        out = poll(FakeModem("2", [SIM_CARD, SIM_ESIM], [NET_ESIM]))
+        self.assertEqual(out["sim.slot"], "eSIM")
+
+    def test_carrier_comes_from_the_active_slots_sim_row(self):
+        fake = FakeModem("2", [SIM_CARD, SIM_ESIM], [NET_ESIM])
+        self.assertEqual(poll(fake)["sim.carrier"], "CarrierB")   # not SIM 1's "CarrierA"
+        self.assertEqual(fake.at_calls, [])                    # no modem round-trip needed
+
+    def test_carrier_falls_back_to_cops_scoped_to_the_active_slot(self):
+        bare = dict(SIM_ESIM, carrier="")
+        fake = FakeModem("2", [SIM_CARD, bare], [NET_ESIM],
+                         at={("AT+COPS?", 2): '\r\n+COPS: 0,0,"CarrierB",7\r\n\r\nOK\r\n'})
+        self.assertEqual(poll(fake)["sim.carrier"], "CarrierB")
+        self.assertEqual([c[1] for c in fake.at_calls], [2])   # sub_id == active slot
+
+    def test_qspn_ucs2_name_is_decoded(self):
+        bare = dict(SIM_CARD, carrier="")
+        fake = FakeModem("1", [bare], [NET_CARD],
+                         at={("AT+QSPN", 1): '\r\n+QSPN: "00430061007200720069006500720041",'
+                                             '"x","x",1,"00101"\r\n\r\nOK\r\n'})
+        self.assertEqual(poll(fake)["sim.carrier"], "CarrierA")
+
+    def test_at_is_not_retried_on_every_fast_poll(self):
+        bare = dict(SIM_ESIM, carrier="")
+        fake = FakeModem("2", [bare], [NET_ESIM])
+        poll(fake, times=6)
+        self.assertEqual(len(fake.at_calls), 2)          # one slow cycle: COPS + QSPN
+
+
+class TestCellLabels(unittest.TestCase):
+    """An eSIM parked on LTE exposed both of these; the hex channel killed the whole poll."""
+
+    def test_hex_lte_channel_does_not_break_the_poll(self):
+        out = poll(FakeModem("2", [SIM_ESIM], [NET_ESIM]))
+        self.assertEqual(out["cell.freq"], "1800 MHz")   # band 3; int("35A") used to raise
+        self.assertEqual(out["signal.rsrp"], -110)
+
+    def test_lte_freq_comes_from_the_band_not_the_bogus_channel(self):
+        """The same tx_channel "8603" was reported on bands 3, 20 and 7 (docs/*.txt)."""
+        for band, mhz in ((3, "1800 MHz"), (20, "800 MHz"), (7, "2600 MHz")):
+            ci = cell("-105", "x", mode="LTE FDD", band=band, ch="8603")
+            self.assertEqual(mudi._freq_label(ci), mhz)
+
+    def test_unknown_band_says_so(self):
+        self.assertEqual(mudi._freq_label(cell("-105", "x", band=999, ch="8603")), "—")
+        self.assertEqual(mudi._freq_label({"mode": "LTE FDD"}), "—")
+
+    def test_lte_band_is_not_labelled_as_nr(self):
+        self.assertEqual(mudi._band_label(cell("-110", "x", mode="LTE FDD", band=3)), "B3")
+        self.assertEqual(mudi._band_label(cell("-96", "x", mode="NR5G-SA FDD", band=71)), "n71")
+        self.assertEqual(mudi._band_label({"mode": "LTE FDD"}), "—")
+
+    def test_nr_arfcn_still_converts_to_mhz(self):
+        ci = cell("-96", "x", mode="NR5G-SA FDD", band=71, ch="127490")
+        self.assertEqual(mudi._freq_label(ci), "637 MHz")
+
+    def test_unparseable_nr_channel_falls_back_to_the_band(self):
+        ci = cell("-96", "x", mode="NR5G-SA FDD", band=71, ch="1F2E")
+        self.assertEqual(mudi._freq_label(ci), "600 MHz")
+
+
+class TestSlotHelpers(unittest.TestCase):
+    def test_slot_id_parses_the_string_slots_the_box_reports(self):
+        self.assertEqual(mudi._slot_id({"current_sim_slot": "2"}, ("current_sim_slot",)), 2)
+        self.assertEqual(mudi._slot_id({"slot": "1"}), 1)
+        self.assertEqual(mudi._slot_id({"current_sim_slot": 0}, ("current_sim_slot",)), 0)
+        self.assertIsNone(mudi._slot_id({"slot": ""}))
+        self.assertIsNone(mudi._slot_id({}))
+
+    def test_slot_id_reads_the_active_slot_not_a_stale_slot_field(self):
+        md = {"slot": "1", "current_sim_slot": "2"}
+        self.assertEqual(mudi._slot_id(md, ("current_sim_slot", "slot")), 2)
+
+    def test_registered_needs_a_negative_dbm_rsrp(self):
+        self.assertTrue(mudi._registered({"rsrp": "-110"}))
+        self.assertTrue(mudi._registered({"rsrp": -96}))
+        self.assertFalse(mudi._registered({"rsrp": 0}))
+        self.assertFalse(mudi._registered({"rsrp": "-"}))
+        self.assertFalse(mudi._registered(None))
+
+    def test_is_esim_reads_the_sim_row_type(self):
+        self.assertTrue(mudi._is_esim(SIM_ESIM))         # type 1
+        self.assertFalse(mudi._is_esim(SIM_CARD))        # type 0
+        self.assertTrue(mudi._is_esim({"slot_type": "esim"}))
+        self.assertFalse(mudi._is_esim({}))
+
+    def test_txt_treats_placeholders_as_absent(self):
+        self.assertEqual(mudi._txt(" T-Mobile "), "T-Mobile")
+        for blank in ("", "  ", "-", "--", "N/A", None):
+            self.assertIsNone(mudi._txt(blank))
+
+    def test_ucs2_only_decodes_actual_ucs2(self):
+        self.assertEqual(mudi._ucs2("00430061007200720069006500720041"), "CarrierA")
+        self.assertEqual(mudi._ucs2("CarrierB"), "CarrierB")
+        self.assertEqual(mudi._ucs2(""), "")
+
+
+class FakeAT:
+    """AT+QNWPREFCFG surface, answering in the format captured on the box."""
+
+    def __init__(self, lists, revision="RG650VEUABR01A03M4G"):
+        self.lists = dict(lists)                         # key -> "1:3:5:..."
+        self.revision = revision                         # US / EU / Asia variants differ here
+        self.writes = []
+
+    def __call__(self, cmd, sub_id, timeout=5):
+        if cmd == "AT+CGMM":
+            return {"data": "\r\nRG650V\r\n\r\nOK\r\n"}
+        if cmd == "AT+CGMR":
+            return {"data": "\r\n%s\r\n\r\nOK\r\n" % self.revision} if self.revision \
+                   else {"data": "\r\nERROR\r\n"}
+        m = re.match(r'AT\+QNWPREFCFG="([a-z0-9_]+)"(?:,([0-9:]+))?$', cmd)
+        if not m:
+            return {"data": "\r\nERROR\r\n"}
+        key, val = m.group(1), m.group(2)
+        if val is None:
+            cur = self.lists.get(key)
+            if cur is None:
+                return {"data": "\r\nERROR\r\n"}
+            return {"data": '\r\n+QNWPREFCFG: "%s",%s\r\n\r\nOK\r\n' % (key, cur)}
+        self.writes.append((key, val, sub_id))
+        self.lists[key] = val
+        return {"data": "\r\nOK\r\n"}
+
+
+EU_NR = "1:3:5:7:8:20:26:28:38:40:41:75:76:77:78"        # what this modem actually reports
+EU_LTE = "1:3:7:8:20:28:38:40"
+
+
+@contextlib.contextmanager
+def band_box(app, at, net):
+    ubus, _at = mudi._ubus, mudi._at
+
+    def fake_ubus(obj, method, args):
+        if obj == "cellular.modem":
+            return {"bus": "cpu", "current_sim_slot": "2"}
+        if obj == "cellular.network":
+            return {"networks": [net] if net else []}
+        return {}
+
+    mudi._ubus, mudi._at = fake_ubus, at
+    try:
+        yield app
+    finally:
+        mudi._ubus, mudi._at = ubus, _at
+
+
+def band_app():
+    app = mudi.MockApp()
+    app.settings.vals = dict(mudi.Settings.DEFAULTS)
+    return app
+
+
+class TestBandLock(unittest.TestCase):
+    """The lock must never write a band list it did not read off THIS modem."""
+
+    def test_lock_pins_the_band_actually_being_served(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE, "nr5g_band": EU_NR})
+        with band_box(app, at, NET_ESIM):                # LTE FDD, band 3
+            app._band_lock(2)
+        self.assertEqual(at.writes, [("lte_band", "3", 2)])
+        self.assertEqual(app.settings.get("band_locked_to"), "B3")
+
+    def test_lock_saves_the_modems_own_list_before_narrowing_it(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+        self.assertEqual(mudi._bands_unpack(app.settings.get("band_saved")),
+                         {"lte_band": EU_LTE})
+
+    def test_unlock_restores_exactly_what_was_saved(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+            at.writes.clear()
+            app._band_unlock(2)
+        self.assertEqual(at.writes, [("lte_band", EU_LTE, 2)])
+        self.assertEqual(at.lists["lte_band"], EU_LTE)   # modem is back where it started
+        self.assertEqual(app.settings.get("band_saved"), "")
+        self.assertEqual(app.settings.get("band_locked_to"), "")
+
+    def test_nr_locks_both_sa_and_nsa_lists(self):
+        net = {"slot": "2", "cell_info": cell("-96", "x", mode="NR5G-SA FDD", band=78, ch="627264")}
+        app, at = band_app(), FakeAT({"nr5g_band": EU_NR, "nsa_nr5g_band": EU_NR})
+        with band_box(app, at, net):
+            app._band_lock(2)
+        self.assertEqual(sorted(at.writes), [("nr5g_band", "78", 2), ("nsa_nr5g_band", "78", 2)])
+        self.assertEqual(app.settings.get("band_locked_to"), "n78")
+
+    def test_lock_refuses_and_writes_nothing_without_a_serving_band(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, None):
+            with self.assertRaises(RuntimeError):
+                app._band_lock(2)
+        self.assertEqual(at.writes, [])
+        self.assertEqual(app.settings.get("band_saved"), "")
+
+    def test_lock_refuses_when_the_list_cannot_be_read_back(self):
+        app, at = band_app(), FakeAT({})                 # QNWPREFCFG answers ERROR
+        with band_box(app, at, NET_ESIM):
+            with self.assertRaises(RuntimeError):
+                app._band_lock(2)
+        self.assertEqual(at.writes, [])
+
+    def test_unlock_refuses_when_nothing_was_saved(self):
+        app, at = band_app(), FakeAT({"lte_band": "3"})
+        with band_box(app, at, NET_ESIM):
+            with self.assertRaises(RuntimeError):
+                app._band_unlock(2)
+        self.assertEqual(at.writes, [])
+
+    def test_a_failed_lock_snaps_the_toggle_back(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        app.settings.set("band_lock", "1")               # the row commits before applying
+        app.wake.clear()
+        with band_box(app, at, None):
+            app._apply_modem("band_lock", "1")
+        self.assertEqual(app.settings.get("band_lock"), "0")
+        self.assertTrue(app.wake.is_set())               # and the row repaints to show it
+
+    def test_a_slow_lock_repaints_the_row_when_it_lands(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        app.wake.clear()
+        with band_box(app, at, NET_ESIM):
+            app._apply_modem("band_lock", "1")
+        self.assertEqual(app.settings.get("band_locked_to"), "B3")
+        self.assertTrue(app.wake.is_set())
+
+    def test_snapshot_records_the_real_list_while_unlocked(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, NET_ESIM):
+            app._snapshot_bands()
+        self.assertEqual(mudi._bands_unpack(app.settings.get("band_saved")),
+                         {"lte_band": EU_LTE})
+
+    def test_snapshot_never_overwrites_a_saved_list_while_locked(self):
+        app, at = band_app(), FakeAT({"lte_band": "3"})
+        app.settings.set("band_lock", "1")
+        app.settings.set("band_saved", "lte_band=" + EU_LTE)
+        with band_box(app, at, NET_ESIM):
+            app._snapshot_bands()
+        self.assertEqual(app.settings.get("band_saved"), "lte_band=" + EU_LTE)
+
+    def test_no_hardcoded_band_list_survives_in_the_source(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "src", "mudi.py")).read()
+        self.assertNotIn("NR5G_BANDS_ALL", src)
+        self.assertNotIn(",71'", src)                    # the old n71 lock literal
+
+
+class TestBandListsAcrossModemVariants(unittest.TestCase):
+    """The RG650V ships as US / EU / Asia variants with different band support. Nothing is
+    hardcoded, so the lock adapts — but a list saved on one must not land on another."""
+
+    def test_lock_records_which_modem_the_list_came_from(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+        self.assertIn("RG650V", app.settings.get("band_modem"))
+        self.assertIn("EU", app.settings.get("band_modem"))
+
+    def test_unlock_refuses_a_list_saved_on_a_different_variant(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE}, revision="RG650VEUABR01A03M4G")
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+            at.writes.clear()
+            at.revision = "RG650VNAABR01A03M4G"          # US module in the same enclosure
+            with self.assertRaises(RuntimeError):
+                app._band_unlock(2)
+        self.assertEqual(at.writes, [])                  # EU list never reaches the US modem
+        self.assertNotEqual(app.settings.get("band_saved"), "")   # and stays available
+
+    def test_unlock_proceeds_on_the_same_modem(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE})
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+            at.writes.clear()
+            app._band_unlock(2)
+        self.assertEqual(at.writes, [("lte_band", EU_LTE, 2)])
+        self.assertEqual(app.settings.get("band_modem"), "")
+
+    def test_an_unidentifiable_modem_does_not_block_the_restore(self):
+        app, at = band_app(), FakeAT({"lte_band": EU_LTE}, revision="")
+        with band_box(app, at, NET_ESIM):
+            app._band_lock(2)
+            at.writes.clear()
+            app._band_unlock(2)
+        self.assertEqual(at.writes, [("lte_band", EU_LTE, 2)])
+
+    def test_lock_works_on_bands_no_european_network_uses(self):
+        for band, mhz in ((71, "600 MHz"), (13, "700 MHz"),      # US
+                          (19, "850 MHz"), (21, "1500 MHz"),     # Japan
+                          (34, "2000 MHz"), (40, "2300 MHz")):   # China / Asia
+            net = {"slot": "1", "cell_info": cell("-95", "x", mode="LTE FDD", band=band)}
+            app, at = band_app(), FakeAT({"lte_band": "1:3:%d" % band})
+            with band_box(app, at, net):
+                app._band_lock(1)
+            self.assertEqual(at.writes, [("lte_band", str(band), 1)])
+            self.assertEqual(app.settings.get("band_locked_to"), "B%d" % band)
+            self.assertEqual(mudi._freq_label(net["cell_info"]), mhz)
+
+
+class TestBandHelpers(unittest.TestCase):
+    def test_band_get_parses_the_modems_answer(self):
+        at = FakeAT({"nr5g_band": EU_NR})
+        _at = mudi._at
+        mudi._at = at
+        try:
+            self.assertEqual(mudi._band_get("nr5g_band", 2), EU_NR)
+            self.assertIsNone(mudi._band_get("lte_band", 2))
+        finally:
+            mudi._at = _at
+
+    def test_band_keys_follow_the_rat(self):
+        self.assertEqual(mudi._band_keys("NR5G-SA FDD"), ("nr5g_band", "nsa_nr5g_band"))
+        self.assertEqual(mudi._band_keys("LTE FDD"), ("lte_band",))
+        self.assertEqual(mudi._band_keys(""), ("lte_band",))
+
+    def test_pack_round_trips_and_rejects_junk(self):
+        d = {"lte_band": EU_LTE, "nr5g_band": EU_NR}
+        self.assertEqual(mudi._bands_unpack(mudi._bands_pack(d)), d)
+        self.assertEqual(mudi._bands_unpack(""), {})
+        self.assertEqual(mudi._bands_unpack("lte_band=rm -rf /"), {})
+        self.assertEqual(mudi._bands_unpack("lte_band=3,junk"), {"lte_band": "3"})
+
+    def test_band_lock_label_names_the_locked_band(self):
+        app = band_app()
+        self.assertEqual(app.band_lock_label(), "Lock current band")
+        app.settings.set("band_lock", "1"); app.settings.set("band_locked_to", "B3")
+        self.assertEqual(app.band_lock_label(), "Band lock B3")

@@ -29,10 +29,6 @@ _FLASH = b'\xff\x07' * (W * H)                            # full-screen cyan (RG
 
 MUDI_VERSION = "0.1"
 BL_DIR = "/sys/class/backlight/soc:backlight"            # brightness (20..120) + bl_power (0 on / 1 off)
-# Full band lists backed up from the modem before the n71 lock (verified 2026-07-15) — used to
-# RESTORE when band lock is turned off.
-NR5G_BANDS_ALL = "2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78"
-NSA_BANDS_ALL  = "2:5:7:12:14:25:26:30:38:41:48:66:71:77:78"
 MODE_AT = {"auto": "AUTO", "5g": "NR5G", "lte": "LTE"}   # net_mode value -> AT+QNWPREFCFG mode_pref
 
 
@@ -115,6 +111,136 @@ def _san(s):                                            # SSIDs can carry emoji 
     t = "".join(ch for ch in (s or "") if 32 <= ord(ch) < 127).strip()
     return t or "—"
 
+def _txt(v):                                            # ubus/AT values: "", "--", None all mean absent
+    if hasattr(v, "group"): v = v.group(1) if v else None
+    t = str(v).strip() if v is not None else ""
+    return t if t and t not in ("-", "--", "N/A", "unknown", "None") else None
+
+def _ucs2(s):
+    """AT+QSPN can answer UCS2-hex ("00430061…0041" = "CarrierA") — seen live on
+       sub_id 1 while AT+COPS? answered the same name in plain text."""
+    t = (s or "").strip()
+    if len(t) >= 8 and len(t) % 4 == 0 and all(c in "0123456789abcdefABCDEF" for c in t):
+        try: return bytes.fromhex(t).decode("utf-16-be").strip("\x00") or s
+        except Exception: return s
+    return s
+
+def _slot_id(d, keys=("slot", "sim_slot", "slot_id", "index")):
+    """Slot identifier of a modem/sim/network dict, as int (the box reports them as
+       STRINGS: current_sim_slot "2", slot "1"). Key order matters: modem status is asked
+       for `current_sim_slot` (the ACTIVE slot), a per-slot entry for its own `slot`."""
+    for k in keys:
+        v = d.get(k)
+        if v is None or str(v).strip() == "": continue
+        t = str(v).strip()
+        return int(t) if t.lstrip("-").isdigit() else t
+    return None
+
+def _registered(ci):
+    """True only for a cell_info that is actually on air. RSRP is negative dBm when real
+       (and arrives as a string, e.g. "-110")."""
+    if not isinstance(ci, dict): return False
+    try: return int(ci.get("rsrp")) < 0
+    except (TypeError, ValueError): return False
+
+def _is_esim(sim):
+    """`cellular.sim status` marks each slot: type 0 = physical card, 1 = eSIM
+       (verified on-box 2026-08-20: slot 1 type 0, slot 2 type 1 — docs/esim.txt)."""
+    if not isinstance(sim, dict): return False
+    t = sim.get("type", sim.get("slot_type"))
+    if isinstance(t, bool) or t is None: return False
+    ts = str(t).strip()
+    return ts == "1" if ts.isdigit() else "esim" in ts.lower()
+
+def _band_label(ci):
+    """LTE bands are B3, NR bands n71 — the mode says which. (An eSIM parked on LTE was
+       being labelled "n3".)"""
+    b = ci.get("band")
+    if b in (None, "", 0, "0"): return "—"
+    return ("n%s" if str(ci.get("mode", "")).upper().startswith("NR") else "B%s") % b
+
+# Nominal downlink frequency per 3GPP band. Band NUMBERING is global (B3 is 1800 MHz on every
+# continent), so this one table serves the US / EU / Asia variants of the modem alike; a band
+# that isn't listed simply renders as "—" rather than a wrong number.
+BAND_MHZ = {1:2100, 2:1900, 3:1800, 4:1700, 5:850, 7:2600, 8:900, 9:1800, 11:1500, 12:700,
+            13:700, 14:700, 17:700, 18:850, 19:850, 20:800, 21:1500, 25:1900, 26:850,
+            28:700, 29:700, 30:2300, 32:1500, 33:1900, 34:2000, 38:2600, 39:1900, 40:2300,
+            41:2500, 42:3500, 43:3700, 44:700, 46:5200, 48:3500, 53:2500, 66:1700, 70:2000,
+            71:600, 75:1500, 76:1500, 77:3700, 78:3500, 79:4700}
+
+
+def _freq_label(ci):
+    """NR gets its exact carrier from the ARFCN (MHz = N*5/1000, verified against the n71
+       lock). LTE does NOT: this modem's `tx_channel` is a fixed value per slot — the
+       physical SIM reported "8603" on band 3, band 20 AND band 7 across three captures
+       (docs/*.txt), and it is a hex string that int() used to choke on. So LTE falls back
+       to the band's nominal downlink frequency: right at band resolution, and honest."""
+    if str(ci.get("mode", "")).upper().startswith("NR"):
+        try: return "%d MHz" % round(int(str(ci.get("tx_channel", "")).strip()) * 5 / 1000.0)
+        except ValueError: pass                         # not a decimal ARFCN -> use the band
+    try: return "%d MHz" % BAND_MHZ[int(ci.get("band"))]
+    except (TypeError, ValueError, KeyError): return "—"
+
+
+def _bare_nets(bus):
+    """`cellular.network info` with no slot: on this box that is the ACTIVE slot's entry."""
+    return _ubus("cellular.network", "info", {"bus": bus}).get("networks") or []
+
+
+def _serving_net(bus, slot, nets=None):
+    """The `networks` entry the given slot is actually on air with, or None.
+
+       Never networks[0]: asked with a slot it returns that slot even when idle, and the
+       IDLE SIM still reports a full cell block (docs/esim.txt: slot 1 sat at RSRP -105
+       with no IP while the eSIM carried the traffic). So the slot is what decides, not
+       the signal."""
+    nets = list(_bare_nets(bus) if nets is None else nets)   # caller may have fetched already
+    if slot is not None and not any(_slot_id(n) == slot for n in nets):
+        nets += _ubus("cellular.network", "info",
+                      {"bus": bus, "slot": slot}).get("networks") or []
+    live = [n for n in nets if _registered(n.get("cell_info"))]
+    for n in live:                                      # prefer the active slot's own entry
+        if slot is not None and _slot_id(n) == slot: return n
+    return live[0] if live else None                    # else: whoever is actually on air
+
+
+def _band_keys(mode):
+    """The AT+QNWPREFCFG lists that govern the RAT we are camped on."""
+    return ("nr5g_band", "nsa_nr5g_band") if str(mode).upper().startswith("NR") else ("lte_band",)
+
+
+def _band_get(key, slot):
+    """Current value of an AT+QNWPREFCFG band list, e.g. "1:3:5:7:8:20:26:28:38:40:41:75:76:77:78"."""
+    d = _at('AT+QNWPREFCFG="%s"' % key, slot, 5).get("data", "") or ""
+    m = re.search(r'\+QNWPREFCFG:\s*"%s",\s*([0-9:]+)' % re.escape(key), d)
+    return m.group(1) if m else None
+
+
+def _modem_id(slot):
+    """Identity of the modem the band lists were read from. The RG650V ships as US / EU /
+       Asia variants with different band support, and the firmware revision is what tells
+       them apart — a list saved on one must never be written back to another."""
+    parts = []
+    for cmd in ("AT+CGMM", "AT+CGMR"):
+        for ln in (_at(cmd, slot, 3).get("data", "") or "").splitlines():
+            ln = ln.strip()
+            if ln and ln != "OK" and not ln.startswith(("AT+", "+CME", "+CMS", "ERROR")):
+                parts.append(ln); break
+    return re.sub(r"[^A-Za-z0-9_.-]", "", "-".join(parts))[:40]
+
+
+def _bands_pack(d):                                     # "nr5g_band=1:3,nsa_nr5g_band=1:3"
+    return ",".join("%s=%s" % kv for kv in sorted(d.items()))
+
+
+def _bands_unpack(s):
+    out = {}
+    for part in (s or "").split(","):
+        k, _, v = part.partition("=")
+        if k.strip() and re.fullmatch(r"[0-9:]+", v.strip() or ""): out[k.strip()] = v.strip()
+    return out
+
+
 def _read(path):
     try:
         with open(path) as f: return f.read().strip()
@@ -127,6 +253,7 @@ class Settings:
     PKG = "mudi"; SEC = "main"
     DEFAULTS = {"brightness": "90", "screen_timeout": "600", "stay_awake_charging": "1",
                 "default_page": "0", "band_lock": "0", "net_mode": "auto",
+                "band_saved": "", "band_locked_to": "", "band_modem": "",
                 "longpress": "1.6", "start_on_boot": "1", "graph_style": "hero"}
 
     def __init__(self):
@@ -156,42 +283,99 @@ class Settings:
 
 
 class CellularSource(DataSource):
+    """Serving-cell data for the ACTIVE SIM — physical card or eSIM.
+
+       Verified against the box on 2026-08-20 with the eSIM active (see docs/esim.txt):
+       - an eSIM is just a slot: `cellular.modem status` -> current_sim_slot "2" (a STRING),
+         and `cellular.sim status` lists both slots with `type` 0 = card, 1 = eSIM;
+       - `cellular.network info` WITHOUT a slot already returns only the active slot, with
+         `slot` set — so the reply is matched back to the slot instead of trusting
+         networks[0], and slot 0 is rejected by the modem ("Invalid parameter");
+       - the carrier name is right there in `cellular.sim status` per slot; AT is only a
+         fallback (AT+QSPN can answer UCS2-hex, AT+COPS? answers plain text).
+    """
     provides = ("signal.rsrp","signal.rsrq","signal.sinr","signal.level",
                 "cell.id","cell.band","cell.freq","cell.bw","net.mode",
                 "sim.carrier","sim.slot")
     cadence = 4.0; name = "cellular"
 
     def __init__(self, bus=BUS):
-        super().__init__(); self.bus = bus; self._n = 0; self._slot = "1"
+        super().__init__(); self.bus = bus; self._n = 0
+        self._slot = None                               # None = not yet told by the modem
+        self._sim = {}                                  # cellular.sim status entry for that slot
+        self._net = {}                                  # last matched network entry
 
     def poll(self):
-        if self._n % 8 == 0:
-            try: self._poll_slow()                      # isolated: never blocks cell data
+        slow = self._slot is None or self._n % 8 == 0   # retry every cycle until a slot is known
+        if slow:
+            try: self._resolve_slot()                   # isolated: never blocks cell data
             except Exception as e: self._emit("sim.err", str(e)[:40])
         self._n += 1
-        r = _ubus("cellular.network", "info", {"bus": self.bus, "slot": int(self._slot)})
-        ci = r["networks"][0]["cell_info"]
-        arfcn = int(ci.get("tx_channel", 0) or 0)
+        ci = self._cell_info()
         self._emit("signal.rsrp", int(ci["rsrp"]))
         self._emit("signal.rsrq", "%s dB" % ci["rsrq"])
         self._emit("signal.sinr", "%s dB" % ci["sinr"])
         self._emit("signal.level", int(ci.get("rsrp_level", 0)))
         self._emit("cell.id", ci.get("id", "—"))
-        self._emit("cell.band", "n%s" % ci["band"] if ci.get("band") else "—")
-        self._emit("cell.freq", "%d MHz" % round(arfcn*5/1000.0) if arfcn else "—")
-        self._emit("cell.bw", ci.get("dl_bandwidth", "—").replace("MHz", " MHz"))
-        self._emit("net.mode", ci.get("mode", "—").split()[0])
+        self._emit("cell.band", _band_label(ci))
+        self._emit("cell.freq", _freq_label(ci))
+        self._emit("cell.bw", (ci.get("dl_bandwidth") or "—").replace("MHz", " MHz"))
+        self._emit("net.mode", (ci.get("mode") or "—").split()[0])
+        self._publish_sim(at_ok=slow)
 
-    def _poll_slow(self):
+    def _cell_info(self):
+        nets = _bare_nets(self.bus)                     # one fetch: switch check + selection
+        self._catch_slot_switch(nets)
+        n = _serving_net(self.bus, self._slot, nets)
+        if n is not None:
+            self._net = n; return n["cell_info"]
+        self._emit("net.mode", "NO SVC")                # say so rather than keep the old SIM's mode
+        self._publish_sim()
+        raise RuntimeError("no registered cell (slot %s)" % self._slot)
+
+    def _catch_slot_switch(self, nets):
+        """Notice a SIM switch on the next 4 s poll instead of at the next 32 s slow cycle.
+           Only when the bare reply names exactly one slot — that is the active one — so a
+           firmware that lists every slot can't be mistaken for a switch. Disagreement
+           triggers a re-ask rather than adopting the reply: `current_sim_slot` stays the
+           authority, and it costs a ubus call only when the two actually differ."""
+        if len(nets) != 1 or self._slot is None: return
+        s = _slot_id(nets[0])
+        if s is not None and s != self._slot:
+            self._resolve_slot()                        # re-ask; current_sim_slot is the authority
+
+    def _resolve_slot(self):
         m = _ubus("cellular.modem", "status", {"bus": self.bus})
-        slot = m.get("current_sim_slot")
-        if slot is None and "modems" in m: slot = m["modems"][0].get("current_sim_slot")
-        if slot: self._slot = str(slot)
-        self._emit("sim.slot", self._slot)
-        r = _ubus("modem.CPU.AT", "get_result_AT",
-                  {"cmd": "AT+QSPN", "sub_id": int(self._slot), "timeout": 3})
-        mm = re.search(r'\+QSPN:\s*"([^"]*)"', r.get("data", ""))
-        if mm and mm.group(1): self._emit("sim.carrier", mm.group(1))
+        md = m if "current_sim_slot" in m else (m.get("modems") or [{}])[0]
+        s = _slot_id(md, ("current_sim_slot", "slot", "sim_slot"))
+        if s is not None: self._slot = s
+        self._sim = self._sim_entry()
+
+    def _sim_entry(self):
+        """The active slot's row of `cellular.sim status` — carrier name + card/eSIM type."""
+        for e in _ubus("cellular.sim", "status", {"bus": self.bus}).get("sims") or []:
+            if self._slot is None or _slot_id(e) == self._slot: return e
+        return {}
+
+    def _publish_sim(self, at_ok=False):
+        self._emit("sim.slot", "eSIM" if _is_esim(self._sim) else
+                   ("SIM%s" % self._slot if self._slot is not None else "SIM?"))
+        c = self._carrier(at_ok)
+        if c: self._emit("sim.carrier", c)
+
+    def _carrier(self, at_ok):
+        for src in (self._sim, self._net):              # ubus knows it; no modem round-trip
+            for k in ("carrier", "operator", "network_name"):
+                v = _txt(src.get(k))
+                if v: return v
+        if not at_ok: return None                       # AT only on the slow cycle
+        sub = self._slot if isinstance(self._slot, int) else 0
+        for cmd, pat in (("AT+COPS?", r'\+COPS:\s*\d+,\s*\d+,\s*"([^"]*)"'),
+                         ("AT+QSPN",  r'\+QSPN:\s*"([^"]*)"')):
+            try: v = _txt(re.search(pat, _at(cmd, sub, 3).get("data", "") or ""))
+            except Exception: v = None
+            if v: return _ucs2(v)
+        return None
 
 
 class WifiSource(DataSource):
@@ -504,8 +688,9 @@ class Row(Widget):
         if not self.in_row(y): return False
         self.act(x); return True
     def act(self, x): pass
-    def draw_label(self, d, th):
-        d.text((14, self.ry()+8), self.label, font=th.mono[11], fill=th.INK)
+    def draw_label(self, d, th):                        # label may be a callable (live text)
+        lbl = self.label() if callable(self.label) else self.label
+        d.text((14, self.ry()+8), lbl, font=th.mono[11], fill=th.INK)
     def _commit(self, nv):
         self.app.settings.set(self.skey, str(nv)); self.app.apply_setting(self.skey, str(nv)); self._inv()
 
@@ -737,7 +922,7 @@ class MetricPage(Page):
 class SignalPage(MetricPage):
     title  = "Signal"
     HEADER = dict(title="sim.carrier", badge="sim.slot", right="net.mode",
-                  flash="signal.rsrp", prefix="SIM")
+                  flash="signal.rsrp", prefix="")
     GAUGE  = dict(value="signal.rsrp", level="signal.level",
                   series="signal.rsrp", unit="dBm  RSRP")
     STATS  = [("RSRQ", "signal.rsrq"), ("SINR", "signal.sinr")]
@@ -795,8 +980,9 @@ class SettingsPage(ScrollPage):
                        fmt=lambda v: GAUGE_STYLES[v].LABEL, wrap=True),
             StepperRow(a, "Default page", "default_page", ["0", "1", "2", "3"],
                        fmt=lambda v: self.PAGE_NAMES[int(v)], wrap=True),
-            ToggleRow(a, "Lock band n71", "band_lock", confirm=True,
-                      msg_on="Lock modem to band n71?", msg_off="Restore all NR bands?"),
+            ToggleRow(a, a.band_lock_label, "band_lock", confirm=True,
+                      msg_on="Lock the modem to the band it is serving on now?",
+                      msg_off="Restore the modem's saved band list?"),
             StepperRow(a, "Network mode", "net_mode", ["auto", "5g", "lte"],
                        fmt=lambda v: {"auto": "Auto", "5g": "5G", "lte": "LTE"}[v],
                        wrap=True, confirm=True),
@@ -897,26 +1083,79 @@ class App:
             with open(BL_DIR + "/brightness", "w") as f: f.write(str(int(v)))
         except Exception: pass
     def _active_slot(self):
+        """sub_id for AT writes MUST be the active slot — on an eSIM that is not slot 1."""
         try:
             m = _ubus("cellular.modem", "status", {"bus": BUS})
-            s = m.get("current_sim_slot")
-            if s is None and "modems" in m: s = m["modems"][0].get("current_sim_slot")
-            return int(s or 1)
+            md = m if "current_sim_slot" in m else (m.get("modems") or [{}])[0]
+            s = _slot_id(md)
+            return s if isinstance(s, int) else 1
         except Exception:
             return 1
     def _apply_modem(self, skey, val):
         try:
             slot = self._active_slot()
             if skey == "band_lock":
-                if val == "1":
-                    _at('AT+QNWPREFCFG="nr5g_band",71', slot); _at('AT+QNWPREFCFG="nsa_nr5g_band",71', slot)
-                else:
-                    _at('AT+QNWPREFCFG="nr5g_band",%s' % NR5G_BANDS_ALL, slot)
-                    _at('AT+QNWPREFCFG="nsa_nr5g_band",%s' % NSA_BANDS_ALL, slot)
+                try:
+                    self._band_lock(slot) if val == "1" else self._band_unlock(slot)
+                except Exception as e:                   # the modem is unchanged -> so is the row
+                    self.settings.set("band_lock", "0" if val == "1" else "1")
+                    print("band lock:", e)
+                self.invalidate()                        # AT is slow: repaint the row when it lands
             elif skey == "net_mode":
                 _at('AT+QNWPREFCFG="mode_pref",%s' % MODE_AT.get(val, "AUTO"), slot)
         except Exception as e:
             print("modem apply", skey, "failed:", e)
+
+    # ---- band lock ----
+    # The modem's own band lists are the only safe ones: a hardcoded list belongs to whatever
+    # network the author was on. This used to lock to n71 and "restore" a US list, which on a
+    # European network locks the box onto a band that does not exist and then hands back bands
+    # the operator never uses. So: lock to the band we are ACTUALLY SERVED ON, and restore
+    # exactly what the modem reported before we narrowed it.
+    def _band_lock(self, slot):
+        net = _serving_net(BUS, slot)
+        ci = (net or {}).get("cell_info") or {}
+        band, mode = ci.get("band"), ci.get("mode") or ""
+        if not band: raise RuntimeError("no serving band to lock to")
+        keys = _band_keys(mode)
+        saved = {}
+        for k in keys:                                   # read BEFORE narrowing anything
+            cur = _band_get(k, slot)
+            if not cur: raise RuntimeError("cannot read %s" % k)
+            saved[k] = cur
+        self.settings.set("band_saved", _bands_pack(saved))
+        self.settings.set("band_modem", _modem_id(slot))
+        for k in keys: _at('AT+QNWPREFCFG="%s",%s' % (k, band), slot)
+        self.settings.set("band_locked_to", _band_label(ci))
+
+    def _band_unlock(self, slot):
+        saved = _bands_unpack(self.settings.get("band_saved"))
+        if not saved: raise RuntimeError("no saved band list to restore")
+        was, now = self.settings.get("band_modem"), _modem_id(slot)
+        if was and now and was != now:                   # uci survives a modem/board swap
+            raise RuntimeError("saved list is from another modem (%s, now %s)" % (was, now))
+        for k, v in saved.items(): _at('AT+QNWPREFCFG="%s",%s' % (k, v), slot)
+        for k in ("band_saved", "band_locked_to", "band_modem"): self.settings.set(k, "")
+
+    def _snapshot_bands(self):
+        """Refresh the saved lists while UNLOCKED, so an unlock always has something true to
+           put back even if the lock was applied by an older build (or by GL's own UI)."""
+        try:
+            if str(self.settings.get("band_lock")) == "1": return
+            slot = self._active_slot()
+            net = _serving_net(BUS, slot)
+            keys = _band_keys(((net or {}).get("cell_info") or {}).get("mode") or "")
+            cur = {k: v for k in keys for v in [_band_get(k, slot)] if v}
+            if len(cur) == len(keys):
+                self.settings.set("band_saved", _bands_pack(cur))
+                self.settings.set("band_modem", _modem_id(slot))
+        except Exception as e:
+            print("band snapshot:", e)
+
+    def band_lock_label(self):
+        to = self.settings.get("band_locked_to")
+        return ("Band lock %s" % to) if (to and str(self.settings.get("band_lock")) == "1") \
+               else "Lock current band"
     def apply_setting(self, skey, val):
         if skey in ("band_lock", "net_mode"):             # AT writes are slow -> off the touch thread
             threading.Thread(target=self._apply_modem, args=(skey, val), daemon=True).start(); return
@@ -1070,6 +1309,7 @@ class App:
             signal.signal(s, lambda *_: self.stop.set())
         signal.signal(signal.SIGUSR1, lambda *_: self._toggle_req.set())   # long-press toggle
         threading.Thread(target=self._touch, daemon=True).start()
+        threading.Thread(target=self._snapshot_bands, daemon=True).start()   # AT reads: off the render path
         self.show(start)
         th = self.theme; prev_anim = False; first = True; t0 = time.monotonic()
         try:
@@ -1111,7 +1351,7 @@ class App:
 
 
 # ───────────────────────── entry ─────────────────────────
-MOCK_DATA = {"sim.carrier":"T-Mobile","sim.slot":"1","net.mode":"NR5G-SA",
+MOCK_DATA = {"sim.carrier":"T-Mobile","sim.slot":"SIM1","net.mode":"NR5G-SA",
              "signal.rsrp":-100,"signal.rsrq":"-13 dB","signal.sinr":"1 dB","signal.level":4,
              "cell.id":"187461017","cell.band":"n25","cell.freq":"1981 MHz","cell.bw":"20 MHz",
              "wifi.ssid":"Sun","wifi.mode":"RPT","wifi.band":"5 GHz","wifi.signal":-38,
