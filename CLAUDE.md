@@ -228,8 +228,11 @@ the physical button. Two cooperating pieces:
     advice would `AttributeError` on the box. Read pixels with numpy (`np.asarray(img)`)
     instead; numpy is already a hard dep. Same reasoning bans `ImageDraw._image` (private,
     version-fragile) — pass the frame explicitly, which is why `Page.draw` takes `img`.
-  - **`python3-unittest` is NOT installed**, so `python3 -m unittest` fails on the box. The
-    test suite runs on the dev machine; for on-device checks write a plain-`assert` script.
+  - **`python3-unittest` IS installed** (re-verified 2026-08-21 — the old "not installed" note
+    was wrong). The full suite runs **on the box**: copy `tests/test_mudi.py`, `src/mudi.py` and
+    `src/mudi.config` into a scratch dir keeping the `tests/` + `src/` layout (a test reads
+    `src/mudi.config`), then `python3 -m unittest discover -s tests`. Measured live: **126 tests,
+    all pass, 2.2 s**. A plain-`assert` script is no longer the only on-device option.
 
 ### Future build tiers / toolchain (for when the PoC graduates)
 - **Tier 1 — raw framebuffer, zero toolchain:** static aarch64-musl C binary that `mmap`s
@@ -364,7 +367,10 @@ reboots persist via `/overlay`):
 - **Installer** — `src/install.sh` (run **on the box**: `cd src && sh install.sh`): device guard
   (root + `240,320` `/dev/fb0` + E5800 model, `MUDI_FORCE=1` overrides model only), installs only
   missing opkg deps (pillow via `--nodeps`), deploys the 4 files, enables both services,
-  idempotently registers them in `sysupgrade.conf`, starts them. **Idempotent → re-running is the
+  idempotently registers them **plus the four `/etc/rc.d/[SK]*mudi*` enable symlinks** in
+  `sysupgrade.conf` (the symlinks *are* the enabled state and `/etc/rc.d` is not preserved
+  generically — without them an upgrade restores the scripts but silently disables both services;
+  `keep.d/gl-tailscale-fix` does the same for its own), starts them. **Idempotent → re-running is the
   update path.** `src/uninstall.sh` reverses it and restores gl_screen. *(Written 2026-07-16; not
   yet live-tested against the Mudi.)*
 - **Manage:** `/etc/init.d/{mudi,mudi-watch} {start,stop,restart,enable,disable}`.

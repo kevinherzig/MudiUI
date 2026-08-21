@@ -121,6 +121,16 @@ for row in $FILES; do
   grep -qxF "$dest" "$SYSUP" || echo "$dest" >> "$SYSUP"
 done
 
+# The /etc/rc.d symlinks ARE the "enabled" state, and /etc/rc.d is not preserved
+# generically (only paths listed here or in /lib/upgrade/keep.d/*). Without them a
+# firmware upgrade restores the scripts but brings both services back DISABLED —
+# silently, since the panel looks identical until the next boot. Globbed rather
+# than hardcoded so a changed START/STOP in the init scripts still works.
+for link in /etc/rc.d/[SK]*mudi /etc/rc.d/[SK]*mudi-watch; do
+  [ -L "$link" ] || continue                       # unmatched glob stays literal
+  grep -qxF "$link" "$SYSUP" || echo "$link" >> "$SYSUP"
+done
+
 # verify gl_screen still starts before mudi (S99) so we grab the panel last.
 gl_s=$(ls /etc/rc.d/ 2>/dev/null | sed -n 's/^S\([0-9]*\)gl_screen$/\1/p' | head -n1)
 if [ -n "$gl_s" ] && [ "$gl_s" -ge 99 ] 2>/dev/null; then

@@ -37,7 +37,8 @@ if [ -f "$SYSUP" ]; then
   say "Cleaning $SYSUP"
   tmp="$SYSUP.mudi.$$"
   grep -vxF -e /usr/bin/mudi.py -e /usr/bin/mudi-watch.py \
-            -e "$INIT_DIR/mudi" -e "$INIT_DIR/mudi-watch" "$SYSUP" > "$tmp" || true
+            -e "$INIT_DIR/mudi" -e "$INIT_DIR/mudi-watch" "$SYSUP" \
+    | grep -vE '^/etc/rc\.d/[SK][0-9]+mudi(-watch)?$' > "$tmp" || true
   mv "$tmp" "$SYSUP"
 fi
 
