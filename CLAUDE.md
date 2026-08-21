@@ -7,7 +7,18 @@ Everything here was reverse-engineered from the live device (starting 2026-07-15
 box over this doc if they ever disagree** — then fix the doc.
 
 ## Working agreements
-- **Deploy transfer:** the box has **no sftp-server**, so `scp` fails — use `ssh host 'cat > /path' < file`.
+- **Deploy transfer:** **`scp` DOES work over port 22** — re-verified live 2026-08-21. This box runs
+  **two SSH daemons**: OpenSSH 9.8 on **:22** (`/usr/lib/sftp-server` present, `Subsystem sftp` in
+  `sshd_config`) and **dropbear on :2222** (no sftp — `scp` to 2222 still fails, which is where the
+  old "no sftp-server" note came from). `ssh host 'cat > /path' < file` remains the daemon-agnostic
+  fallback.
+- **Root's authorized_keys lives in TWO places, one per daemon:** OpenSSH reads
+  `/root/.ssh/authorized_keys` (`sshd_config: AuthorizedKeysFile .ssh/authorized_keys`, no
+  `sshd_config.d` override), dropbear reads `/etc/dropbear/authorized_keys`. **`ssh-copy-id` only
+  writes the dropbear file**, so it silently fixes :2222 and leaves :22 refusing the key (hit
+  2026-08-21 — and an `ssh-copy-id`-warmed **ControlMaster socket masks it**: every later `ssh mudi`
+  rides the password-authenticated master and looks like key auth succeeded. Test with
+  `ssh -S none -o BatchMode=yes -o PreferredAuthentications=publickey`). Copy the key into both.
 - **Commit only when Kevin asks.** This is a git repo (single `main`).
 - **Don't reboot the Mudi remotely** — it's a travel router; a reboot can drop the cellular ssh
   link. Cold-boot tests happen when Kevin is at the device.
