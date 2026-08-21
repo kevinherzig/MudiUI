@@ -238,6 +238,46 @@ Key objects: `cellular.*`, `mcu`, `lpm`, `gl-clients`, `system`, `network.interf
   (NR cell identity hex), `mode` (`NR5G-SA FDD`…), `band` (int → `n71`), `rsrp`/`rsrq`/`sinr`
   (+`*_level` 0–5), `dl_bandwidth`, `tx_channel` (NR-ARFCN). Carrier MHz from NR-ARFCN (FR1,
   N≤599999): `MHz = ARFCN * 5 / 1000` (e.g. 127490 → 637.5 MHz).
+- **⚠️ eSIM = a slot, not a separate API — VERIFIED live 2026-08-20 with the eSIM active**
+  (full dump: `docs/esim.txt`, produced by `src/diag_sim.py`). On this box slot 1 = physical
+  card, **slot 2 = eSIM**; there is no `cellular.esim` object.
+  - `ubus call cellular.modem status '{"bus":"cpu"}'` → `current_sim_slot` is a **STRING**
+    (`"2"`), plus `slot_switch_status`. No carrier field here.
+  - **`ubus call cellular.sim status '{"bus":"cpu"}'` → `sims[]` per slot with `slot`,
+    `iccid`, `carrier`, `status`, `strength`, `technology` and `type` — `type 0` = physical
+    card, `type 1` = eSIM.** This is the carrier source (`carrier`, e.g. `"CarrierA"` / `"CarrierB"` in the
+    redacted captures) *and* the
+    eSIM marker; no AT needed. (`cellular.sim info` gives `imsi`/`mcc`/`mnc`/`apn_list`.)
+  - `cellular.network info '{"bus":"cpu"}'` **without a slot already returns only the ACTIVE
+    slot** (each entry carries its own `slot`, also a string). With `slot:1` it returns the
+    idle card's entry — which parses fine but has no signal — and **`slot:0` is rejected**
+    (`{"ret":2,"resp":"Invalid parameter"}`), so slots here are 1-based. Never take
+    `networks[0]`: match the entry whose `slot` is the active one, and treat a **negative
+    RSRP** (a string, `"-110"`) as "actually on air".
+  - **The IDLE SIM is not idle-looking**: with the eSIM carrying traffic, slot 1 still
+    reported a full `cell_info` (RSRP `"-105"`, LTE B3) and only an empty `ipv4` gave it
+    away. Signal strength therefore cannot pick the active SIM — **the slot decides**.
+  - **Both directions verified live 2026-08-20** — `docs/esim.txt` + `docs/esim-sample-2.txt`
+    (eSIM, `current_sim_slot "2"`) and `docs/sim1.txt` (physical card, `"1"`). In both the
+    bare reply returned the ACTIVE slot, and only the active slot's `ipv4` carried an IP.
+  - **A SIM switch is caught within one 4 s poll** (`CellularSource._catch_slot_switch`):
+    if the bare reply names a different single slot than the one held, the source re-asks
+    `current_sim_slot` rather than adopting the reply — the modem stays the authority.
+- **⚠️ `cell_info.tx_channel` is USELESS ON LTE — and a HEX STRING, so `int()` on it raises
+  and killed the whole cellular poll** (that is why the panel froze on an eSIM parked on LTE,
+  2026-08-20). Three captures show it is a **fixed value per slot, not a channel**: slot 1
+  reported `"8603"` on band 3, band 20 *and* band 7; slot 2 reported `"35A"` throughout. So
+  **only NR converts a channel to MHz** (`ARFCN*5/1000`, verified against the n71 lock); LTE
+  falls back to the band's nominal downlink frequency (`BAND_MHZ`, right at band resolution)
+  and `—` for an unlisted band. `cell_info.band` is a bare int, so it must be labelled by RAT
+  — `n71` for NR, `B3` for LTE (`_band_label`).
+- **Carrier: `cellular.sim status` first, AT only as fallback.** `AT+QSPN` can answer
+  **UCS2-hex** (`"0043…0041"` = `CarrierA`) while `AT+COPS?` answers plain text
+  for the same SIM → try COPS first, decode UCS2 (`_ucs2`). **A second capture minutes later
+  (`docs/esim-sample-2.txt`) caught QSPN `sub_id` 0 answering the PHYSICAL SIM's name while
+  COPS `sub_id` 0 answered the active eSIM's — QSPN's sub_id scoping drifts, COPS did not.** `AT+QUIMSLOT?` is **not supported**
+  (ERROR on every sub_id). `sub_id` 0 and 2 both returned the ACTIVE (eSIM) SIM, `sub_id` 1 the
+  physical card — consistent with "sub_id must equal the active slot".
 - **⚠️ Dual-SIM active carrier** (both SIMs stay registered — don't trust a global operator):
   1. active slot = `ubus call cellular.modem status '{"bus":"cpu"}'` → `current_sim_slot`.
   2. carrier = `ubus call modem.CPU.AT get_result_AT '{"cmd":"AT+QSPN","sub_id":<active_slot>}'`.
@@ -254,11 +294,31 @@ AT commands: `ubus call modem.CPU.AT get_result_AT '{"cmd":<AT>, "sub_id":<slot>
   `="lte_band",<list>`, `="mode_pref",<...>`. Colon-separated band lists. **Persists in NV across
   reboots.**
 - **Cell lock:** `AT+QNWLOCK` (lock to a specific PCI/ARFCN).
-- **Current state — locked to n71** (applied 2026-07-15, verified `nr5g_band=71` &
-  `nsa_nr5g_band=71`; stays on NR5G-NSA b71, and signal actually improved: RSRP -105→-98, SINR
-  2→8). **Restore full band lists:**
-  - SA: `AT+QNWPREFCFG="nr5g_band",2:5:7:12:13:14:25:26:29:30:38:41:48:66:70:71:77:78`
-  - NSA: `AT+QNWPREFCFG="nsa_nr5g_band",2:5:7:12:14:25:26:30:38:41:48:66:71:77:78`
+- **⚠️ NEVER hardcode a band list — it belongs to whatever network the author was on.** The
+  original lock pinned **n71** and "restored" a **US** list; on this box (Sweden, MCC 240) that
+  locks the modem to a band that does not exist here and then hands back bands the operators
+  don't use. The modem's real SA/NSA list here is
+  `1:3:5:7:8:20:26:28:38:40:41:75:76:77:78` (read live 2026-08-20) — **and reading it is the
+  point: never assume it.**
+- **`Settings → Lock current band` (rewritten 2026-08-20)** — pins the modem to **the band it
+  is actually being served on**, and restores **exactly the list the modem reported before**:
+  1. `_serving_net()` → `cell_info.band` + `mode`; `_band_keys(mode)` picks the lists that
+     govern that RAT (`nr5g_band`+`nsa_nr5g_band` for NR, `lte_band` for LTE).
+  2. read each with `AT+QNWPREFCFG="<key>"`, save to uci `mudi.main.band_saved`
+     (`key=1:3:5,key2=…`) **before** narrowing, and record `band_locked_to` for the row label.
+  3. lock = write `<key>,<band>`; unlock = write the saved lists back, then clear both keys.
+  Anything missing (no service, unreadable list, nothing saved) **aborts without writing** and
+  snaps the toggle back.
+- **Modem variants (RG650V ships US / EU / Asia with different band support) need no special
+  case** — nothing in MudiUI carries a band list, so the lock adapts by reading this modem and
+  pinning the band it is served on. The one hazard is uci outliving the hardware: `band_saved`
+  is tagged with `band_modem` (`AT+CGMM`-`AT+CGMR`, the revision string is what separates the
+  variants), and an unlock whose tag disagrees **refuses rather than writing another variant's
+  list**. An unidentifiable modem (both AT commands ERROR) skips the check rather than blocking
+  the restore. `BAND_MHZ` is display-only and safe across regions: 3GPP band NUMBERING is
+  global (B3 = 1800 MHz everywhere); unlisted bands render `—`. `App._snapshot_bands()` re-reads the lists at startup **while
+  unlocked**, so an unlock still has a true list to restore after an older build's lock.
+  `band_lock`/`net_mode` AT writes always use `sub_id = _active_slot()` (the eSIM's slot, §6).
 
 ## 8. MCU side channel (optional)
 The `mcu` ubus object (readable Lua daemon `/usr/bin/mcu`, copy `reference/mcu.eco.lua`, run by
@@ -312,11 +372,15 @@ MudiUI/
 │   ├── mudi-watch.py             ← always-on long-press toggle watcher (second event0 reader)
 │   ├── mudi.init / mudi-watch.init  ← procd init scripts
 │   ├── install.sh / uninstall.sh ← on-device installer / uninstaller (device-guarded, idempotent)
+│   ├── diag_sim.py               ← read-only SIM/eSIM ubus+AT dump (run on the box, masks IDs)
 │   ├── mudi_signal_live.py       ← earlier single-file monolith (reference)
 │   ├── bench.py                  ← render perf spike
 │   └── sample_modem.py           ← modem cadence spike
 ├── tests/
 │   └── test_mudi.py              ← stdlib unittest suite (python3 -m unittest discover -s tests)
+├── docs/
+│   ├── esim.txt / esim-sample-2.txt / sim1.txt  ← diag_sim captures, eSIM- and card-active
+│   └── redact_capture.py         ← publication pass over a capture (run BEFORE committing one)
 └── reference/
     ├── gl_screen.aarch64.elf     ← stock UI binary (stripped) for strings/analysis
     ├── mcu.eco.lua               ← readable MCU daemon (Lua/eco)

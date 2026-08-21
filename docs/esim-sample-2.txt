@@ -1,0 +1,502 @@
+# REDACTED FOR PUBLICATION by docs/redact_capture.py. Operator names, SIM identifiers,
+# MCC/MNC, APNs, IP addresses and serving-cell IDs are placeholders. Everything the
+# code reasons about is as captured: slot numbers, sim `type` (0 card / 1 eSIM), band,
+# mode, rsrp, tx_channel, which entry carries an IP, and the QNWPREFCFG band lists.
+
+== ubus objects ==
+cellular.cm
+cellular.collect
+cellular.failover
+cellular.modem
+cellular.network
+cellular.sim
+cellular.status
+lpm
+mcu
+modem.CPU.AT
+network.interface.modem_cpu
+
+### signatures: cellular.cm
+$ ubus -v list cellular.cm
+'cellular.cm' @b3cae0b8
+	"cm_get_status":{"bus":"String","slot":"Integer","flag":"Integer"}
+	"cm_start_dial":{"bus":"String","slot":"Integer","source":"Integer"}
+	"cm_stop_dial":{"bus":"String","slot":"Integer","flag":"Integer","source":"Integer"}
+	"cm_update_dial_status":{"bus":"String","slot":"Integer","update":"Table"}
+	"cm_dial_restore":{"bus":"String","slot":"Integer","nw_st":"Integer"}
+	"cm_update_conn_status":{"bus":"String","slot":"Integer","enable":"Integer"}
+
+### signatures: cellular.collect
+$ ubus -v list cellular.collect
+'cellular.collect' @3783eb82
+	"get_signals":{"bus":"String","time":"Integer"}
+	"get_traffic":{"bus":"String"}
+	"clean_traffic":{"bus":"String","(unknown)","slot":"Integer","type":"Integer"}
+
+### signatures: cellular.failover
+$ ubus -v list cellular.failover
+'cellular.failover' @56d2267d
+	"switch_event":{"event":"String","slot":"Integer","bus":"String"}
+	"start":{"bus":"String"}
+	"stop":{"bus":"String"}
+
+### signatures: cellular.modem
+$ ubus -v list cellular.modem
+'cellular.modem' @a994c502
+	"update_modem_info":{"bus":"String","action":"String"}
+	"get_modem_info":{"bus":"String"}
+	"info":{"bus":"String"}
+	"status":{"bus":"String"}
+	"clean_switch_count":{"bus":"String"}
+	"get_all_config":{"bus":"String"}
+	"get_feature_config":{"bus":"String"}
+	"get_slot_priority_config":{"bus":"String"}
+	"set_feature_config":{"bus":"String"}
+	"set_slot_priority_config":{"bus":"String","slot_priority":"Array"}
+	"set_airplane_mode":{"enable":"Boolean"}
+	"set_3gpp_rel_status":{"bus":"String","rel_version":"String"}
+
+### signatures: cellular.network
+$ ubus -v list cellular.network
+'cellular.network' @88ed9835
+	"info":{"bus":"String","slot":"Integer"}
+	"status":{"bus":"String","slot":"Integer"}
+	"daig_info":{"bus":"String","slot":"Integer"}
+	"update_info":{"bus":"String","slot":"Integer"}
+	"update_status":{"bus":"String","slot":"Integer","dial_progress":"Integer","dial_status":"String"}
+	"debug_at_info":{"bus":"String","slot":"Integer"}
+	"set_rrc_seg":{"bus":"String","slot":"Integer","lte_segallowed":"Integer","nr5g_segallowed":"Integer"}
+	"get_rrc_seg":{"bus":"String","slot":"Integer"}
+
+### signatures: cellular.sim
+$ ubus -v list cellular.sim
+'cellular.sim' @7ef39bdc
+	"init":{"bus":"String"}
+	"info":{"bus":"String"}
+	"status":{"bus":"String"}
+	"get_config":{"iccid":"String"}
+	"set_config":{"iccid":"String","data":"Table"}
+	"set_pincode":{"bus":"String","iccid":"String","pin_code":"String"}
+
+### signatures: cellular.status
+$ ubus -v list cellular.status
+'cellular.status' @6ebbde64
+	"cleanup_resources":{}
+	"get_event":{"bus":"String","main_type":"Integer","base_type":"Integer","sub_type":"Integer","action":"String","data":"String","slot":"Integer","interface":"String"}
+	"set_cellular_log_level":{"level":"Integer"}
+
+### signatures: lpm
+$ ubus -v list lpm
+'lpm' @022df654
+	"get_status":{}
+	"get_config":{}
+	"set_config":{"phy_sleep_time":"Integer","wifi_sleep_time":"Integer","auto_shutdown_time":"Integer","system_sleep_enable":"Integer","minitor_time":"Integer"}
+	"get_otg_notice":{}
+	"change_wifi_config":{}
+	"change_phy_config":{}
+	"set_screen":{"action":"String"}
+	"set_typec":{"status":"String"}
+	"lpm_debug":{}
+	"lpm_log_set_level":{"log_level":"Integer"}
+	"lpm_log_get_level":{}
+
+### signatures: mcu
+$ ubus -v list mcu
+'mcu' @07204c74
+	"send_custom_msg":{}
+	"set_warning":{"temp_low":"Table","capacity":"Table","temp_high":"Table"}
+	"system_reboot":{}
+	"update_battery_state":{}
+	"system_reft":{}
+	"reload":{}
+	"system_renw":{}
+	"status":{}
+	"set_product_flag":{}
+	"cmd_json":{"cmd":"String"}
+	"version":{}
+	"system_update":{}
+	"cmd_string":{"cmd":"String"}
+	"get_warning":{}
+	"reset_button":{}
+
+### signatures: modem.CPU.AT
+$ ubus -v list modem.CPU.AT
+'modem.CPU.AT' @8fc20935
+	"get_result_AT":{"cmd":"String","timeout":"Integer","source_flag":"Integer","sub_id":"Integer"}
+	"update_AT_process":{"action":"Integer","at_port":"String","at_offset":"Integer"}
+	"set_at_log_level":{"level":"Integer"}
+
+### signatures: network.interface.modem_cpu
+$ ubus -v list network.interface.modem_cpu
+'network.interface.modem_cpu' @033c3086
+	"up":{}
+	"down":{}
+	"renew":{}
+	"status":{}
+	"prepare":{}
+	"dump":{}
+	"add_device":{"name":"String","link-ext":"Boolean","vlan":"Array"}
+	"remove_device":{"name":"String","link-ext":"Boolean","vlan":"Array"}
+	"notify_proto":{}
+	"remove":{}
+	"set_data":{}
+
+### cellular.modem status {'bus': 'cpu'}
+$ ubus call cellular.modem status {"bus": "cpu"}
+{
+	"bus": "cpu",
+	"status": 0,
+	"current_sim_slot": "2",
+	"slot_switch_status": 0,
+	"slot_switch_count": 0
+}
+
+### cellular.modem status 
+$ ubus call cellular.modem status {}
+{
+	"modems": [
+		{
+			"bus": "cpu",
+			"status": 0,
+			"current_sim_slot": "2",
+			"slot_switch_status": 0,
+			"slot_switch_count": 0
+		}
+	]
+}
+
+### cellular.sim info {'bus': 'cpu'}
+$ ubus call cellular.sim info {"bus": "cpu"}
+{
+	"sims": [
+		{
+			"slot": "1",
+			"bus": "cpu",
+			"iccid": "****************0001",
+			"imsi": "***********0001",
+			"mcc": "001",
+			"mnc": "01",
+			"phone_number": "****",
+			"apn_list": [
+				"apn.example.net"
+			]
+		},
+		{
+			"slot": "2",
+			"bus": "cpu",
+			"iccid": "****************0002",
+			"imsi": "***********0002",
+			"mcc": "001",
+			"mnc": "02",
+			"phone_number": "****",
+			"apn_list": [
+				"internet"
+			]
+		}
+	]
+}
+
+### cellular.sim status {'bus': 'cpu'}
+$ ubus call cellular.sim status {"bus": "cpu"}
+{
+	"sims": [
+		{
+			"slot": "1",
+			"bus": "cpu",
+			"iccid": "****************0001",
+			"carrier": "CarrierA",
+			"status": 6,
+			"strength": 3,
+			"type": 0,
+			"technology": 4,
+			"apn": "apn.example.net"
+		},
+		{
+			"slot": "2",
+			"bus": "cpu",
+			"iccid": "****************0002",
+			"carrier": "CarrierB",
+			"status": 6,
+			"strength": 3,
+			"type": 1,
+			"technology": 4,
+			"apn": ""
+		}
+	]
+}
+
+### cellular.esim status {'bus': 'cpu'}
+$ ubus call cellular.esim status {"bus": "cpu"}
+Command failed: Not found
+
+### cellular.esim list {'bus': 'cpu'}
+$ ubus call cellular.esim list {"bus": "cpu"}
+Command failed: Not found
+
+### cellular.esim profile_list {'bus': 'cpu'}
+$ ubus call cellular.esim profile_list {"bus": "cpu"}
+Command failed: Not found
+
+### cellular.network info {'bus': 'cpu'}
+$ ubus call cellular.network info {"bus": "cpu"}
+{
+	"networks": [
+		{
+			"slot": "2",
+			"bus": "cpu",
+			"network_mode": "AUTO",
+			"ip_type": 0,
+			"network_interface": "modem_cpu",
+			"ipv4": {
+				"ip": "10.0.0.2",
+				"netmask": "255.255.255.252",
+				"gateway": "10.0.0.1",
+				"dns": [
+					"192.0.2.1",
+					"192.0.2.2"
+				]
+			},
+			"ipv6": [
+				
+			],
+			"cell_info": {
+				"id": "1A2B3C5",
+				"type": "servingcell",
+				"mode": "LTE FDD",
+				"band": 3,
+				"rsrp": "-109",
+				"rsrp_level": 2,
+				"rsrq": "-14",
+				"rsrq_level": 2,
+				"sinr": "11",
+				"sinr_level": 3,
+				"dl_bandwidth": "20MHz",
+				"ul_bandwidth": "20MHz",
+				"tx_channel": "35A"
+			}
+		}
+	],
+	"ret": 0,
+	"resp": "Success"
+}
+
+### cellular.network info {'bus': 'cpu', 'slot': 0}
+$ ubus call cellular.network info {"bus": "cpu", "slot": 0}
+{
+	"ret": 2,
+	"resp": "Invalid parameter"
+}
+
+### cellular.network info {'bus': 'cpu', 'slot': 1}
+$ ubus call cellular.network info {"bus": "cpu", "slot": 1}
+{
+	"networks": [
+		{
+			"slot": "1",
+			"bus": "cpu",
+			"network_mode": "AUTO",
+			"ip_type": 0,
+			"network_interface": "modem_cpu",
+			"ipv4": {
+				"dns": [
+					
+				]
+			},
+			"ipv6": [
+				
+			],
+			"cell_info": {
+				"id": "1A2B001",
+				"type": "servingcell",
+				"mode": "LTE FDD",
+				"band": 20,
+				"rsrp": "-82",
+				"rsrp_level": 4,
+				"rsrq": "-12",
+				"rsrq_level": 2,
+				"sinr": "11",
+				"sinr_level": 3,
+				"dl_bandwidth": "10MHz",
+				"ul_bandwidth": "10MHz",
+				"tx_channel": "8603"
+			}
+		}
+	],
+	"ret": 0,
+	"resp": "Success"
+}
+
+### cellular.network info {'bus': 'cpu', 'slot': 2}
+$ ubus call cellular.network info {"bus": "cpu", "slot": 2}
+{
+	"networks": [
+		{
+			"slot": "2",
+			"bus": "cpu",
+			"network_mode": "AUTO",
+			"ip_type": 0,
+			"network_interface": "modem_cpu",
+			"ipv4": {
+				"ip": "10.0.0.2",
+				"netmask": "255.255.255.252",
+				"gateway": "10.0.0.1",
+				"dns": [
+					"192.0.2.1",
+					"192.0.2.2"
+				]
+			},
+			"ipv6": [
+				
+			],
+			"cell_info": {
+				"id": "1A2B3C5",
+				"type": "servingcell",
+				"mode": "LTE FDD",
+				"band": 3,
+				"rsrp": "-109",
+				"rsrp_level": 2,
+				"rsrq": "-14",
+				"rsrq_level": 2,
+				"sinr": "11",
+				"sinr_level": 3,
+				"dl_bandwidth": "20MHz",
+				"ul_bandwidth": "20MHz",
+				"tx_channel": "35A"
+			}
+		}
+	],
+	"ret": 0,
+	"resp": "Success"
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QSPN', 'sub_id': 0, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QSPN", "sub_id": 0, "timeout": 5}
+{
+	"data": "\r\n+QSPN: \"00430061007200720069006500720041\",\"00430061007200720069006500720041\",\"00430061007200720069006500720041\",1,\"00101\"\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QSPN', 'sub_id': 1, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QSPN", "sub_id": 1, "timeout": 5}
+{
+	"data": "\r\n+QSPN: \"00430061007200720069006500720041\",\"00430061007200720069006500720041\",\"00430061007200720069006500720041\",1,\"00101\"\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QSPN', 'sub_id': 2, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QSPN", "sub_id": 2, "timeout": 5}
+{
+	"data": "\r\n+QSPN: \"CarrierB\",\"CarrierB\",\"CarrierB\",0,\"00102\"\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+COPS?', 'sub_id': 0, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+COPS?", "sub_id": 0, "timeout": 5}
+{
+	"data": "\r\n+COPS: 0,0,\"CarrierB\",7\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+COPS?', 'sub_id': 1, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+COPS?", "sub_id": 1, "timeout": 5}
+{
+	"data": "\r\n+COPS: 0,0,\"CarrierA\",7\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+COPS?', 'sub_id': 2, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+COPS?", "sub_id": 2, "timeout": 5}
+{
+	"data": "\r\n+COPS: 0,0,\"CarrierB\",7\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QUIMSLOT?', 'sub_id': 0, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QUIMSLOT?", "sub_id": 0, "timeout": 5}
+{
+	"data": "\r\nERROR\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QUIMSLOT?', 'sub_id': 1, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QUIMSLOT?", "sub_id": 1, "timeout": 5}
+{
+	"data": "\r\nERROR\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QUIMSLOT?', 'sub_id': 2, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QUIMSLOT?", "sub_id": 2, "timeout": 5}
+{
+	"data": "\r\nERROR\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+CPIN?', 'sub_id': 0, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+CPIN?", "sub_id": 0, "timeout": 5}
+{
+	"data": "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+CPIN?', 'sub_id': 1, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+CPIN?", "sub_id": 1, "timeout": 5}
+{
+	"data": "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+CPIN?', 'sub_id': 2, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+CPIN?", "sub_id": 2, "timeout": 5}
+{
+	"data": "\r\n+CPIN: READY\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QNWPREFCFG="nr5g_band"', 'sub_id': 0, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QNWPREFCFG=\"nr5g_band\"", "sub_id": 0, "timeout": 5}
+{
+	"data": "\r\n+QNWPREFCFG: \"nr5g_band\",1:3:5:7:8:20:26:28:38:40:41:75:76:77:78\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QNWPREFCFG="nr5g_band"', 'sub_id': 1, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QNWPREFCFG=\"nr5g_band\"", "sub_id": 1, "timeout": 5}
+{
+	"data": "\r\n+QNWPREFCFG: \"nr5g_band\",1:3:5:7:8:20:26:28:38:40:41:75:76:77:78\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### modem.CPU.AT get_result_AT {'cmd': 'AT+QNWPREFCFG="nr5g_band"', 'sub_id': 2, 'timeout': 5}
+$ ubus call modem.CPU.AT get_result_AT {"cmd": "AT+QNWPREFCFG=\"nr5g_band\"", "sub_id": 2, "timeout": 5}
+{
+	"data": "\r\n+QNWPREFCFG: \"nr5g_band\",1:3:5:7:8:20:26:28:38:40:41:75:76:77:78\r\n\r\nOK\r\n",
+	"channel_status": true
+}
+
+### uci cellular
+$ uci -q show cellular
+(empty)
+
+### uci modem
+$ uci -q show modem
+(empty)
+
+### uci glmodem
+$ uci -q show glmodem
+glmodem.global=global
+glmodem.global.log_level='1'
+glmodem.global.cellular_ref_version='1.1'
+glmodem.sms_sync=sms_sync
+
+### uci mudi
+$ uci -q show mudi
+mudi.main=settings
+mudi.main.brightness='90'
+mudi.main.screen_timeout='600'
+mudi.main.stay_awake_charging='1'
+mudi.main.default_page='0'
+mudi.main.band_lock='0'
+mudi.main.net_mode='auto'
+mudi.main.longpress='1.6'
+mudi.main.start_on_boot='1'
