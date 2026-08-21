@@ -1,14 +1,14 @@
 #!/bin/sh
 # MudiUI one-line installer bootstrap — run ON the GL-E5800 "Mudi":
 #
-#   wget -q https://github.com/kevinherzig/MudiUI/releases/latest/download/install-mudiui.sh -O install-mudiui.sh && sh install-mudiui.sh
+#   wget -q https://raw.githubusercontent.com/manderss99/MudiUI/main/install-mudiui.sh -O install-mudiui.sh && sh install-mudiui.sh
 #
 # It downloads the MudiUI source from GitHub and hands off to src/install.sh (which does the
 # hardware guard, dependencies, deploy, service enable, and start). Set MUDIUI_REF to install a
-# branch/tag other than main.
+# branch/tag other than main, or MUDIUI_REPO to pull from a different fork.
 set -eu
 
-REPO="kevinherzig/MudiUI"
+REPO="${MUDIUI_REPO:-manderss99/MudiUI}"
 REF="${MUDIUI_REF:-main}"
 TARBALL="https://codeload.github.com/$REPO/tar.gz/refs/heads/$REF"
 TMP="/tmp/mudiui-src"

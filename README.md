@@ -72,24 +72,36 @@ display rather than the stock app's internals. The two hand the panel back and f
 **One line, on the router.** SSH into the Mudi and run:
 
 ```sh
-wget -q https://github.com/kevinherzig/MudiUI/releases/latest/download/install-mudiui.sh -O install-mudiui.sh && sh install-mudiui.sh
+wget -q https://raw.githubusercontent.com/manderss99/MudiUI/main/install-mudiui.sh -O install-mudiui.sh && sh install-mudiui.sh
 ```
 
 That downloads MudiUI and runs the on-device installer, which **guards the hardware** (refuses to
 run on anything that isn't a 240×320 E5800 panel), installs only missing dependencies, deploys the
 files, enables both services, registers them in `/etc/sysupgrade.conf`, and starts the UI.
-**Re-running it updates in place.** To install a branch/tag other than `main`, set `MUDIUI_REF`.
+**Re-running it updates in place.** To install a branch/tag other than `main`, set `MUDIUI_REF`
+(e.g. `MUDIUI_REF=fix/esim-active-sim sh install-mudiui.sh`); to pull from a different fork, set
+`MUDIUI_REPO`.
 
 <details>
 <summary>Alternative: install from a local clone (no network fetch on the router)</summary>
 
-The Mudi has no `scp`/sftp, so stream the files with **tar over SSH** (replace the address with
-your router's):
+Stock GL firmware serves SSH with **dropbear**, which has no sftp subsystem — so `scp` fails and
+the files are streamed with **tar over SSH** instead (replace the address with your router's):
 
 ```sh
-git clone https://github.com/kevinherzig/MudiUI.git && cd MudiUI/src
+git clone https://github.com/manderss99/MudiUI.git && cd MudiUI/src
 tar cf - mudi.py mudi-watch.py mudi.init mudi-watch.init mudi.config install.sh uninstall.sh \
 | ssh root@192.168.8.1 'mkdir -p /tmp/mudiui && tar xf - -C /tmp/mudiui && sh /tmp/mudiui/install.sh'
+```
+
+If you've installed `openssh-server` + `openssh-sftp-server` on the router (`opkg list-installed |
+grep openssh`), plain `scp` works too:
+
+```sh
+ssh root@192.168.8.1 'mkdir -p /tmp/mudiui'
+scp mudi.py mudi-watch.py mudi.init mudi-watch.init mudi.config install.sh uninstall.sh \
+    root@192.168.8.1:/tmp/mudiui/
+ssh root@192.168.8.1 'sh /tmp/mudiui/install.sh'
 ```
 </details>
 
@@ -98,7 +110,7 @@ tar cf - mudi.py mudi-watch.py mudi.init mudi-watch.init mudi.config install.sh 
 **One line, on the router.** SSH into the Mudi and run:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/kevinherzig/MudiUI/main/src/uninstall.sh | sh
+wget -qO- https://raw.githubusercontent.com/manderss99/MudiUI/main/src/uninstall.sh | sh
 ```
 
 That stops and disables both services, removes the installed files, strips them from

@@ -10,8 +10,10 @@ box over this doc if they ever disagree** — then fix the doc.
 - **Deploy transfer:** **`scp` DOES work over port 22** — re-verified live 2026-08-21. This box runs
   **two SSH daemons**: OpenSSH 9.8 on **:22** (`/usr/lib/sftp-server` present, `Subsystem sftp` in
   `sshd_config`) and **dropbear on :2222** (no sftp — `scp` to 2222 still fails, which is where the
-  old "no sftp-server" note came from). `ssh host 'cat > /path' < file` remains the daemon-agnostic
-  fallback.
+  old "no sftp-server" note came from). **OpenSSH is NOT stock**: `openssh-server` +
+  `openssh-sftp-server` were opkg-installed on this box 2026-08-10, and stock GL firmware is
+  dropbear-only — so a reflash/factory reset takes `scp` away again. `ssh host 'cat > /path' < file`
+  (or `tar cf - … | ssh host 'tar xf - -C …'`) remains the daemon-agnostic fallback.
 - **Root's authorized_keys lives in TWO places, one per daemon:** OpenSSH reads
   `/root/.ssh/authorized_keys` (`sshd_config: AuthorizedKeysFile .ssh/authorized_keys`, no
   `sshd_config.d` override), dropbear reads `/etc/dropbear/authorized_keys`. **`ssh-copy-id` only
